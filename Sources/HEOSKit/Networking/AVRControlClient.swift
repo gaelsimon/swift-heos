@@ -131,6 +131,11 @@ public actor AVRControlClient {
         try await send("PW?")
     }
 
+    /// Asks for the main zone; a receiver with zones answers "ZMON" or "ZMOFF".
+    public func queryMainZone() async throws {
+        try await send("ZM?")
+    }
+
     // MARK: - Parsing
 
     /// Parses an AVR `MVMAX` response and converts to HEOS scale (0–100).
