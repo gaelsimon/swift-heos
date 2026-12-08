@@ -134,6 +134,10 @@ extension HEOSService {
             self.avrClient = nil
         }
 
+        if host != avrHost {
+            avrPower = AVRPower()
+            avrHost = host
+        }
         let client = AVRControlClient()
         do {
             try await client.connect(host: host)
@@ -145,6 +149,7 @@ extension HEOSService {
             // Query power state; response flows through the event stream
             do {
                 try await client.queryPower()
+                try await client.queryMainZone()
             } catch {
                 await stateUpdater.reportNonFatal(source: "avr.queryPower", message: error.localizedDescription)
             }
@@ -162,18 +167,11 @@ extension HEOSService {
         avrEventTask = Task {
             do {
                 for try await message in avrClient.receiveStream() {
-                    switch message {
-                    case "PWON":
-                        await stateUpdater.setPowerState(true)
-                    case "PWSTANDBY":
-                        await stateUpdater.setPowerState(false)
-                    case let msg where msg.hasPrefix("MVMAX "):
-                        if let heosMax = AVRControlClient.parseMaxVolume(from: msg) {
-                            HEOSLogger.avr.info("AVR max volume: \(msg) → HEOS cap: \(heosMax)")
-                            await stateUpdater.setMaxVolume(heosMax)
-                        }
-                    default:
-                        break
+                    if let heosMax = AVRControlClient.parseMaxVolume(from: message) {
+                        HEOSLogger.avr.info("AVR max volume: \(message) → HEOS cap: \(heosMax)")
+                        await stateUpdater.setMaxVolume(heosMax)
+                    } else {
+                        await applyAVRLine(message)
                     }
                 }
             } catch {
@@ -198,7 +196,7 @@ extension HEOSService {
 
         HEOSLogger.avr.info("Auto-powering on amp for pending command...")
         try await avrClient.powerOn()
-        await stateUpdater.setPowerState(true)
+        await applyAVRLine("PWON")
 
         // Poll for HEOS reconnection (amp boot takes 3-15s)
         let deadline = ContinuousClock.now + .seconds(15)
@@ -216,12 +214,18 @@ extension HEOSService {
 
     func ensurePoweredOn() async throws {
         guard let avrClient, await avrClient.isConnected else { return }
-        let powered = await stateUpdater.isPoweredOn
-        if !powered {
+        // The whole unit: a receiver playing in Zone 2 with its main zone off is already on.
+        if !avrPower.unitOn {
             HEOSLogger.avr.info("Auto-powering on amp for play action...")
             try await avrClient.powerOn()
-            await stateUpdater.setPowerState(true)
+            await applyAVRLine("PWON")
             try await Task.sleep(for: .milliseconds(500))
+        }
+    }
+
+    func applyAVRLine(_ line: String) async {
+        if let shown = avrPower.apply(line) {
+            await stateUpdater.setPowerState(shown)
         }
     }
 

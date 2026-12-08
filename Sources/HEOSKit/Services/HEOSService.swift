@@ -11,6 +11,9 @@ public actor HEOSService {
     var systemService: SystemService?
     var avrClient: AVRControlClient?
     var avrEventTask: Task<Void, Never>?
+    var avrPower = AVRPower()
+    /// The receiver `avrPower` describes; a reconnect to the same one keeps what it learned while it was on.
+    var avrHost: String?
     var upnpTransport: UPnPAVTransportClient?
     var upnpACT: UPnPACTClient?
     var volumeLimitTask: Task<Void, Never>?
@@ -488,21 +491,20 @@ public actor HEOSService {
     // MARK: - Power Control (AVR)
 
     public func powerOn() async throws {
-        guard let avrClient else {
-            HEOSLogger.avr.warning("AVR client not available")
-            return
-        }
-        try await avrClient.powerOn()
-        await stateUpdater.setPowerState(true)
+        try await sendPower(avrPower.onCommand)
     }
 
     public func powerOff() async throws {
+        try await sendPower(avrPower.offCommand)
+    }
+
+    private func sendPower(_ command: String) async throws {
         guard let avrClient else {
             HEOSLogger.avr.warning("AVR client not available")
             return
         }
-        try await avrClient.powerOff()
-        await stateUpdater.setPowerState(false)
+        try await avrClient.send(command)
+        await applyAVRLine(command)
     }
 
 
