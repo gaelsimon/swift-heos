@@ -24,6 +24,10 @@ public protocol StateUpdater: AnyObject, Sendable {
     func setPlayerVolume(pid: Int, level: Int)
     func addDiscoveredDevice(_ device: DiscoveredDevice)
     func setPowerState(_ isPoweredOn: Bool)
+    /// The address whose receiver answered on port 23, so its power can be switched; nil when none did.
+    func setPowerControlHost(_ host: String?)
+    /// Nil for a receiver without zones, or when no receiver answers.
+    func setReceiverZones(_ zones: ReceiverZones?)
     func setMaxVolume(_ level: Int?)
     func setTrackMetadata(_ metadata: TrackMetadata?)
     func reportNonFatal(source: String, message: String)
@@ -39,6 +43,8 @@ public protocol StateUpdater: AnyObject, Sendable {
 }
 
 public extension StateUpdater {
+    func setPowerControlHost(_ host: String?) {}
+    func setReceiverZones(_ zones: ReceiverZones?) {}
     func setMaxVolume(_ level: Int?) {}
     func setTrackMetadata(_ metadata: TrackMetadata?) {}
 
