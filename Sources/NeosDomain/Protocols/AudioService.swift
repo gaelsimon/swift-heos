@@ -87,6 +87,16 @@ public protocol AccountService: Sendable {
 public protocol PowerControlService: Sendable {
     func powerOn() async throws
     func powerOff() async throws
+    /// Switches one zone of the selected receiver; Zone 2 is also set to play the network stream.
+    func setZone(_ zone: ReceiverZone, on: Bool) async throws
+    func setZone2Volume(_ level: Int) async throws
+    func setZone2Muted(_ muted: Bool) async throws
+}
+
+/// Follows the speaker the user chose, which may live at another address than the session.
+public protocol PlayerSelectionService: Sendable {
+    /// Reads the speaker's playback state and points power, volume cap, seek and track quality at `host`.
+    func selectPlayer(pid: Int, host: String) async
 }
 
 /// UPnP-based transport actions (seek, position, metadata).
@@ -112,7 +122,7 @@ public protocol AudioService:
     ConnectionService & DiscoveryService &
     PlayerControlService & QueueService & GroupService &
     BrowseService & SearchService & AccountService &
-    PowerControlService & UPnPTransportService & PlaybackSyncService {}
+    PowerControlService & UPnPTransportService & PlaybackSyncService & PlayerSelectionService {}
 
 // MARK: - Default Parameter Overloads
 
@@ -137,6 +147,26 @@ public extension ConnectionService {
 
     func resume() async {
         // Nothing to bring back when there was no socket to begin with.
+    }
+}
+
+public extension PowerControlService {
+    func setZone(_ zone: ReceiverZone, on: Bool) async throws {
+        // Services without receivers (demo, mocks) have no zones to switch.
+    }
+
+    func setZone2Volume(_ level: Int) async throws {
+        // Nor a Zone 2 to turn up.
+    }
+
+    func setZone2Muted(_ muted: Bool) async throws {
+        // Nor one to mute.
+    }
+}
+
+public extension PlayerSelectionService {
+    func selectPlayer(pid: Int, host: String) async {
+        // Services with one device behind them (demo, mocks) have nothing to re-point.
     }
 }
 

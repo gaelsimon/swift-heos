@@ -29,9 +29,16 @@ public actor AVRControlClient {
 
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
-                try await Task.sleep(for: timeout)
                 // A refused or silent port leaves the connection in .waiting for good; cancelling it
                 // moves it to .cancelled so the continuation below resumes and the group can finish.
+                // A cancelled caller cancels it too, or the group would wait on it forever; once ready,
+                // this child is cancelled by the group and the connection must stay.
+                do {
+                    try await Task.sleep(for: timeout)
+                } catch {
+                    if conn.state != .ready { conn.cancel() }
+                    throw error
+                }
                 conn.cancel()
                 throw TransportError.timeout
             }

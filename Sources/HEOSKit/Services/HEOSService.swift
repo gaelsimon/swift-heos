@@ -14,6 +14,25 @@ public actor HEOSService {
     var avrPower = AVRPower()
     /// The receiver `avrPower` describes; a reconnect to the same one keeps what it learned while it was on.
     var avrHost: String?
+    /// The receiver and UPnP change running or queued; see `changeControls`.
+    var controlsChange: Task<Void, Never>?
+    /// Runs as each change starts; tests hold it there to stage an overlap.
+    var onControlsChange: @Sendable (ControlsChange) async -> Void = { _ in }
+    var avrPort = 23
+    var avrTimeout: Duration = .seconds(10)
+    /// Runs once a receiver accepted the connection; tests hold it there to stage a race.
+    var afterAVRConnect: @Sendable () async -> Void = {}
+    lazy var zone2VolumeThrottle = Throttle<Int>(interval: Self.volumeThrottleInterval, action: { [weak self] level in
+        try await self?.sendZone2Volume(level)
+    }, onError: { [weak self] error in
+        await self?.stateUpdater.reportNonFatal(source: "zone2Volume", message: error.localizedDescription)
+    })
+    /// The address the CLI session is on.
+    var sessionHost: String?
+    /// The selected speaker's address when it is not the session's: the receiver and UPnP clients point there.
+    var controlsHost: String?
+    /// The speaker chosen in this session; a reconnect keeps it even when it is a group member.
+    var chosenPID: Int?
     var upnpTransport: UPnPAVTransportClient?
     var upnpACT: UPnPACTClient?
     var volumeLimitTask: Task<Void, Never>?
@@ -97,17 +116,27 @@ public actor HEOSService {
         // Tear down any existing connection before reconnecting
         eventTask?.cancel()
         eventTask = nil
-        avrEventTask?.cancel()
-        avrEventTask = nil
         await connection?.disconnect()
         connection = nil
         await searchChannel?.close()
         searchChannel = nil
 
+        if host != sessionHost {
+            controlsHost = nil
+            chosenPID = nil
+            await changeControls(.detach)
+        }
+        sessionHost = host
+
         // Plain TCP on the given port (1255 for HEOS CLI)
         let transport = TCPTransport()
         let conn = HEOSConnection(transport: transport)
         try await conn.connect(host: host, port: port)
+        // A Disconnect while the socket opened wins: it cleared the session host.
+        guard sessionHost == host else {
+            await conn.disconnect()
+            throw HEOSServiceError.notConnected
+        }
 
         self.connection = conn
         let channel = SearchChannel(host: host, port: port, makeTransport: { TCPTransport() })
@@ -142,18 +171,22 @@ public actor HEOSService {
 
         await conn.startHeartbeat()
 
-        // Best-effort UPnP AVTransport connection for seek/position (port 60006, same host). Before the AVR
-        // connection, which can wait its whole timeout on a speaker without port 23.
-        connectUPnP(host: host)
-
-        // Best-effort AVR connection for power control (port 23, same host)
-        await connectAVR(host: host)
+        guard sessionHost == host else { return }
+        await changeControls(.attach(controlsHost ?? host))
 
         HEOSLogger.service.info("Connected and initialized")
     }
 
     public func disconnect() async {
+        // First, so a speaker chosen during the teardown cannot open the receiver again.
+        sessionHost = nil
+        controlsHost = nil
+        chosenPID = nil
         await tearDownSession()
+        avrHost = nil
+        avrPower = AVRPower()
+        await stateUpdater.setPowerControlHost(nil)
+        await stateUpdater.setReceiverZones(nil)
         await connectionCoordinator.clearTarget()
         await stopContinuousDiscovery()
         await stateUpdater.setMaxVolume(nil)
@@ -488,23 +521,94 @@ public actor HEOSService {
         return try await requireSystemService().checkAccount()
     }
 
+    // MARK: - Selection
+
+    public func selectPlayer(pid: Int, host: String) async {
+        guard sessionHost != nil else { return }
+        chosenPID = pid
+        await connectionCoordinator.updateLastPlayerID(pid)
+        // Mid-reconnect every read fails and would show an empty player; the reconnect reads this speaker anyway.
+        if connection != nil, await !connectionCoordinator.isReconnecting {
+            let snapshot = await fetchPlayerSnapshot(pid: pid)
+            guard await stateUpdater.selectedPlayerID == pid else { return }
+            await apply(snapshot: snapshot)
+        }
+        // A quicker switch may have chosen another speaker while this one was being read.
+        guard await stateUpdater.selectedPlayerID == pid else { return }
+        await pointControls(at: host)
+    }
+
+    /// Before `connect` opens the receiver and UPnP clients, so a remembered speaker elsewhere gets them first time.
+    func followAddress(of player: Player) {
+        guard !player.ip.isEmpty else { return }
+        controlsHost = player.ip == sessionHost ? nil : player.ip
+    }
+
+    func pointControls(at host: String) async {
+        guard sessionHost != nil, !host.isEmpty, host != (controlsHost ?? sessionHost) else { return }
+        controlsHost = host
+        HEOSLogger.service.info("Receiver and transport controls now follow \(host)")
+        await changeControls(.attach(host))
+    }
+
     // MARK: - Power Control (AVR)
 
     public func powerOn() async throws {
-        try await sendPower(avrPower.onCommand)
+        try await sendPower(avrPower.onCommands)
     }
 
     public func powerOff() async throws {
-        try await sendPower(avrPower.offCommand)
+        try await sendPower(avrPower.offCommands)
     }
 
-    private func sendPower(_ command: String) async throws {
-        guard let avrClient else {
+    public func setZone(_ zone: ReceiverZone, on: Bool) async throws {
+        guard let avrClient = controlledAVR else { throw HEOSServiceError.notConnected }
+        let commands = switch (zone, on) {
+        case (.main, true): ["ZMON"]
+        case (.main, false): ["ZMOFF"]
+        case (.zone2, true): ["Z2ON", "Z2NET"]
+        case (.zone2, false): ["Z2OFF"]
+        }
+        for command in commands {
+            try await avrClient.send(command)
+            await applyAVRLine(command)
+        }
+    }
+
+    public func setZone2Muted(_ muted: Bool) async throws {
+        guard let avrClient = controlledAVR else { throw HEOSServiceError.notConnected }
+        let command = muted ? "Z2MUON" : "Z2MUOFF"
+        try await avrClient.send(command)
+        await applyAVRLine(command)
+    }
+
+    public func setZone2Volume(_ level: Int) async throws {
+        guard controlledAVR != nil else { throw HEOSServiceError.notConnected }
+        await zone2VolumeThrottle.submit(level)
+    }
+
+    func sendZone2Volume(_ level: Int) async throws {
+        guard let avrClient = controlledAVR else { return }
+        let range = ReceiverZones.zone2VolumeRange
+        let command = "Z2" + String(format: "%02d", min(max(level, range.lowerBound), range.upperBound))
+        try await avrClient.send(command)
+        await applyAVRLine(command)
+    }
+
+    /// The receiver client, only while it is the one at the address the controls follow.
+    var controlledAVR: AVRControlClient? {
+        avrHost == (controlsHost ?? sessionHost) ? avrClient : nil
+    }
+
+    private func sendPower(_ commands: [String]) async throws {
+        guard let avrClient = controlledAVR else {
             HEOSLogger.avr.warning("AVR client not available")
             return
         }
-        try await avrClient.send(command)
-        await applyAVRLine(command)
+        for command in commands {
+            try await avrClient.send(command)
+            await applyAVRLine(command)
+        }
     }
 
 

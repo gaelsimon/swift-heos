@@ -64,37 +64,17 @@ extension HEOSService {
         eventTask?.cancel()
         eventTask = nil
         await eventRouter?.cancelPendingFetches()
-        avrEventTask?.cancel()
-        avrEventTask = nil
         await connectionCoordinator.cancelReconnection()
         await resetVolumeThrottles()
-        await avrClient?.disconnect()
-        avrClient = nil
-        volumeLimitTask?.cancel()
-        volumeLimitTask = nil
-        if let old = upnpACT { Task { await old.invalidateSession() } }
-        upnpACT = nil
-        if let old = upnpTransport { Task { await old.invalidateSession() } }
-        upnpTransport = nil
+        await changeControls(.detach)
         await connection?.disconnect()
         connection = nil
         await searchChannel?.close()
         searchChannel = nil
     }
 
+    /// Runs inside `changeControls` only, after the previous clients were closed.
     func connectUPnP(host: String) {
-        // Clean up any existing UPnP sessions (prevents in-flight request leaks on reconnect)
-        volumeLimitTask?.cancel()
-        volumeLimitTask = nil
-        if let old = upnpTransport {
-            Task { await old.invalidateSession() }
-            self.upnpTransport = nil
-        }
-        if let old = upnpACT {
-            Task { await old.invalidateSession() }
-            self.upnpACT = nil
-        }
-
         do {
             upnpTransport = try UPnPAVTransportClient(host: host)
             HEOSLogger.upnp.info("UPnP AVTransport client ready for \(host):60006")
@@ -125,59 +105,72 @@ extension HEOSService {
         }
     }
 
+    /// Runs inside `changeControls` only, so no other receiver change can interleave with it.
     func connectAVR(host: String) async {
-        // Clean up any existing AVR connection (prevents resource/task leaks on reconnect)
-        avrEventTask?.cancel()
-        avrEventTask = nil
-        if let oldClient = avrClient {
-            await oldClient.disconnect()
-            self.avrClient = nil
-        }
-
         if host != avrHost {
             avrPower = AVRPower()
             avrHost = host
+            await stateUpdater.setReceiverZones(nil)
         }
         let client = AVRControlClient()
         do {
-            try await client.connect(host: host)
+            try await client.connect(host: host, port: avrPort, timeout: avrTimeout)
+            await afterAVRConnect()
+            guard !Task.isCancelled else {
+                await client.disconnect()
+                return
+            }
             self.avrClient = client
+            await stateUpdater.setPowerControlHost(host)
+            // What was learned before: the receiver's answers below may repeat it and so change nothing.
+            await stateUpdater.setReceiverZones(avrPower.zones)
 
             // Start event listener FIRST (the sole reader on the connection)
-            startAVREventListening()
+            startAVREventListening(client)
 
             // Query power state; response flows through the event stream
             do {
                 try await client.queryPower()
                 try await client.queryMainZone()
+                try await client.send("Z2?")
+                try await client.send("Z2MU?")
             } catch {
                 await stateUpdater.reportNonFatal(source: "avr.queryPower", message: error.localizedDescription)
             }
 
         } catch {
+            await client.disconnect()
+            // Superseded by a newer change: that one publishes its own state.
+            guard !Task.isCancelled else { return }
             HEOSLogger.avr.warning("AVR connection failed (power control unavailable): \(error.localizedDescription)")
             await stateUpdater.reportNonFatal(source: "avr.connect", message: error.localizedDescription)
-            self.avrClient = nil
+            await stateUpdater.setPowerControlHost(nil)
         }
     }
 
-    func startAVREventListening() {
-        guard let avrClient else { return }
-
+    func startAVREventListening(_ client: AVRControlClient) {
         avrEventTask = Task {
             do {
-                for try await message in avrClient.receiveStream() {
-                    if let heosMax = AVRControlClient.parseMaxVolume(from: message) {
-                        HEOSLogger.avr.info("AVR max volume: \(message) → HEOS cap: \(heosMax)")
-                        await stateUpdater.setMaxVolume(heosMax)
-                    } else {
-                        await applyAVRLine(message)
-                    }
+                for try await message in client.receiveStream() {
+                    guard await receive(message, from: client) else { break }
                 }
             } catch {
                 HEOSLogger.avr.warning("AVR event stream ended: \(error.localizedDescription)")
             }
         }
+    }
+
+    /// A line already buffered from a receiver the controls have left is dropped; returns false once it has been left.
+    @discardableResult
+    func receive(_ message: String, from client: AVRControlClient) async -> Bool {
+        guard avrClient === client else { return false }
+        if let heosMax = AVRControlClient.parseMaxVolume(from: message) {
+            HEOSLogger.avr.info("AVR max volume: \(message) → HEOS cap: \(heosMax)")
+            await stateUpdater.setMaxVolume(heosMax)
+        } else {
+            await applyAVRLine(message)
+        }
+        return true
     }
 
     func ensureConnected() async throws {
@@ -186,8 +179,9 @@ extension HEOSService {
             return
         }
 
-        // Auto wake-up: if amp is in standby but AVR is reachable, power on and wait
-        guard let avrClient, await avrClient.isConnected, !isWakingUp else {
+        // Auto wake-up: if amp is in standby but AVR is reachable, power on and wait. Only the session's own
+        // receiver brings the session back.
+        guard let avrClient, avrHost == sessionHost, await avrClient.isConnected, !isWakingUp else {
             throw HEOSServiceError.notConnected
         }
 
@@ -212,8 +206,13 @@ extension HEOSService {
         throw HEOSServiceError.notConnected
     }
 
+    /// The speaker chosen in this session, as it is: a group member stays a member across a reconnect.
+    func chosenPlayer(in players: [Player]) -> Player? {
+        chosenPID.flatMap { pid in players.first { $0.pid == pid } }
+    }
+
     func ensurePoweredOn() async throws {
-        guard let avrClient, await avrClient.isConnected else { return }
+        guard let avrClient = controlledAVR, await avrClient.isConnected else { return }
         // The whole unit: a receiver playing in Zone 2 with its main zone off is already on.
         if !avrPower.unitOn {
             HEOSLogger.avr.info("Auto-powering on amp for play action...")
@@ -224,8 +223,12 @@ extension HEOSService {
     }
 
     func applyAVRLine(_ line: String) async {
+        let zones = avrPower.zones
         if let shown = avrPower.apply(line) {
             await stateUpdater.setPowerState(shown)
+        }
+        if avrPower.zones != zones {
+            await stateUpdater.setReceiverZones(avrPower.zones)
         }
     }
 
@@ -314,7 +317,8 @@ extension HEOSService {
         if sources == nil { await retryMusicSources() }
 
         let host = await connectionCoordinator.lastHost
-        guard let preferred = preferredPlayer(from: players, groups: fetchedGroups ?? [], cachedPID: cachedPID, host: host) else {
+        guard let preferred = chosenPlayer(in: players)
+            ?? preferredPlayer(from: players, groups: fetchedGroups ?? [], cachedPID: cachedPID, host: host) else {
             HEOSLogger.service.warning("getPlayers returned empty during parallel load; skipping player state")
             return
         }
@@ -322,6 +326,7 @@ extension HEOSService {
         let resolvedPID = preferred.pid
         await connectionCoordinator.updateLastPlayerID(resolvedPID)
         await stateUpdater.setSelectedPlayerID(resolvedPID)
+        followAddress(of: preferred)
 
         // Phase 3: player-specific state
         if resolvedPID != cachedPID {
@@ -388,9 +393,11 @@ extension HEOSService {
         if sources == nil { await retryMusicSources() }
 
         let host = await connectionCoordinator.lastHost
-        if let player = preferredPlayer(from: players, groups: fetchedGroups ?? [], cachedPID: nil, host: host) {
+        if let player = chosenPlayer(in: players)
+            ?? preferredPlayer(from: players, groups: fetchedGroups ?? [], cachedPID: nil, host: host) {
             await connectionCoordinator.updateLastPlayerID(player.pid)
             await stateUpdater.setSelectedPlayerID(player.pid)
+            followAddress(of: player)
             await loadPlayerState(pid: player.pid)
         }
     }

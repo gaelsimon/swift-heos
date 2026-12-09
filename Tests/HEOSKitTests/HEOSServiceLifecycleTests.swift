@@ -353,7 +353,7 @@ struct HEOSServiceLifecycleTests {
 }
 
 /// Answers each command the way one speaker with a one-track queue would.
-private actor SpeakerTransport: TransportProtocol {
+actor SpeakerTransport: TransportProtocol {
     private var continuation: AsyncThrowingStream<Data, Error>.Continuation?
     private(set) var isConnected = false
     var isReceiving: Bool { continuation != nil }
@@ -413,7 +413,7 @@ private actor SpeakerTransport: TransportProtocol {
     }
 }
 
-private extension HEOSService {
+extension HEOSService {
     func useBrowseService(_ service: HEOSKit.BrowseService) {
         browseService = service
     }

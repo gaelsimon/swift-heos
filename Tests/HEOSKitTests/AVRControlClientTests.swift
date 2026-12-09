@@ -60,3 +60,18 @@ struct AVRControlClientConnectTests {
         #expect(ContinuousClock.now - start < .seconds(3))
     }
 }
+
+@Suite("Receiver connection")
+struct AVRConnectCancellationTests {
+    /// A cancelled caller used to leave the connection waiting on a silent port for good.
+    /// Without the fix the whole run hangs here rather than failing.
+    @Test func aCancelledConnectReturnsAtOnce() async {
+        let client = AVRControlClient()
+        let started = ContinuousClock.now
+        let attempt = Task { try await client.connect(host: "127.0.0.1", port: 1, timeout: .seconds(10)) }
+        try? await Task.sleep(for: .milliseconds(50))
+        attempt.cancel()
+        _ = await attempt.result
+        #expect(started.duration(to: .now) < .seconds(2))
+    }
+}

@@ -161,6 +161,19 @@ final class MockStateUpdater: StateUpdater, @unchecked Sendable {
         self.isPoweredOn = isPoweredOn
     }
 
+    var powerControlHost: String?
+    var receiverZones: ReceiverZones?
+
+    func setReceiverZones(_ zones: ReceiverZones?) {
+        calls.append("setReceiverZones")
+        receiverZones = zones
+    }
+
+    func setPowerControlHost(_ host: String?) {
+        calls.append("setPowerControlHost:\(host ?? "nil")")
+        powerControlHost = host
+    }
+
     func setMaxVolume(_ level: Int?) {
         calls.append("setMaxVolume:\(level ?? -1)")
         maxVolume = level
