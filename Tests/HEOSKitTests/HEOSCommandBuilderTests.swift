@@ -284,4 +284,10 @@ struct HEOSCommandBuilderTests {
         ))
         #expect(result == "heos://browse/play_stream?pid=100&sid=2&cid=c123&mid=s12345&name=BBC Radio 1\r\n")
     }
+
+    /// Measured on a Marantz: the address is the rest of the line, fetched as it is and never decoded.
+    @Test func playURLKeepsAnAddressWithAQueryAsItIs() {
+        let result = builder.build(.playURL(pid: 100, url: "https://radio.example/live.mp3?a=1&b=x%2Fy"))
+        #expect(result == "heos://browse/play_stream?pid=100&url=https://radio.example/live.mp3?a=1&b=x%2Fy\r\n")
+    }
 }

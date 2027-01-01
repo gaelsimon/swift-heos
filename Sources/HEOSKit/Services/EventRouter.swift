@@ -148,6 +148,8 @@ actor EventRouter {
                     try await playerService?.getNowPlayingMedia(pid: pid)
                 })
                 if let mediaAndOptions = fetched, let (media, options) = mediaAndOptions {
+                    // Another speaker may have been chosen while this one answered.
+                    guard await isSelectedPlayer(event) else { return }
                     await stateUpdater.setNowPlaying(media)
                     await stateUpdater.setNowPlayingOptions(options)
                     return
@@ -199,6 +201,7 @@ actor EventRouter {
                 if let queue = try await withTimeout("queue_changed", timeout: fetchTimeout + .seconds(5), operation: { [playerService] in
                     try await playerService?.getQueue(pid: pid)
                 }) {
+                    guard await isSelectedPlayer(event) else { return }
                     await stateUpdater.setQueue(queue ?? [])
                     return
                 }
