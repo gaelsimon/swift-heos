@@ -326,6 +326,41 @@ struct EventRouterTests {
         await connection.disconnect()
     }
 
+    // MARK: - Late Answers
+
+    /// The speaker answers after another one was chosen: its track and queue must not show on that one.
+    @Test(arguments: ["player_now_playing_changed", "player_queue_changed"])
+    @MainActor func aLateAnswerDoesNotReachTheSpeakerChosenMeanwhile(eventName: String) async throws {
+        let transport = MockTCPTransport(autoRespond: false)
+        let connection = HEOSConnection(transport: transport)
+        try await connection.connect(host: "test", port: 1255)
+        let state = MockStateUpdater()
+        state.selectedPlayerID = 42
+        let router = EventRouter(
+            stateUpdater: state,
+            playerService: PlayerService(connection: connection),
+            groupService: nil,
+            browseService: nil
+        )
+        await waitUntil { await transport.isReceiving }
+        await router.handle(makeEvent(eventName, message: ["pid": "42"]))
+        await waitUntil { await transport.sentData.count == 1 }
+
+        state.selectedPlayerID = 7
+        let item = #"{"type":"song","song":"Song A","album":"","artist":"","image_url":"","mid":"m1","qid":1,"sid":5}"#
+        let isQueue = eventName == "player_queue_changed"
+        await transport.enqueueResponse("""
+        {"heos":{"command":"player/\(isQueue ? "get_queue" : "get_now_playing_media")","result":"success",\
+        "message":"pid=42"},"payload":\(isQueue ? "[\(item)]" : item)}
+        """)
+        await transport.deliverNextResponse()
+        try? await Task.sleep(for: .milliseconds(200))
+
+        #expect(state.nowPlaying == nil)
+        #expect(state.queue.isEmpty)
+        await connection.disconnect()
+    }
+
     // MARK: - Grouped Speakers
 
     @Test @MainActor func queueChangedForAnotherMemberKeepsTheSelectedFetch() async throws {

@@ -9,7 +9,15 @@ public actor TCPTransport: TransportProtocol {
     private static let delimiter = Data("\r\n".utf8)
     private static let maxBufferSize = 1_048_576  // 1 MB
 
-    public init() {}
+    private let connectTimeout: Duration
+
+    public init() {
+        self.init(connectTimeout: .seconds(10))
+    }
+
+    init(connectTimeout: Duration) {
+        self.connectTimeout = connectTimeout
+    }
 
     public var isConnected: Bool {
         connection?.state == .ready
@@ -40,11 +48,11 @@ public actor TCPTransport: TransportProtocol {
         }
     }
 
-    /// Races a 10-second timeout against the connection reaching a terminal state.
+    /// Races the timeout against the connection reaching a terminal state.
     private func awaitConnection(_ conn: NWConnection) async throws {
         try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask {
-                try await Task.sleep(for: .seconds(10))
+            group.addTask { [connectTimeout] in
+                try await Task.sleep(for: connectTimeout)
                 throw TransportError.timeout
             }
             group.addTask {
@@ -79,7 +87,13 @@ public actor TCPTransport: TransportProtocol {
                 }
             }
             // First task to finish wins; cancel the other
-            try await group.next()
+            do {
+                try await group.next()
+            } catch {
+                // The task on the connection ends only with it, and the group waits for both.
+                conn.cancel()
+                throw error
+            }
             group.cancelAll()
         }
     }

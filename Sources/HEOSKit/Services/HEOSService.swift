@@ -290,7 +290,7 @@ public actor HEOSService {
         guard let playerService else { return }
         let playState = try? await playerService.getPlayState(pid: pid)
         let nowPlaying = try? await playerService.getNowPlayingMedia(pid: pid)
-        await applyResyncedPlayback(playState: playState, nowPlaying: nowPlaying, to: stateUpdater)
+        await applyResyncedPlayback(pid: pid, playState: playState, nowPlaying: nowPlaying, to: stateUpdater)
     }
 
     public func next(pid: Int) async throws {
@@ -664,10 +664,12 @@ public enum HEOSServiceError: Error, Sendable, LocalizedError {
 /// Applies resynced playback values, skipping any that failed to fetch (`nil`) so a
 /// transient failure never overwrites good state with defaults.
 func applyResyncedPlayback(
+    pid: Int,
     playState: PlayState?,
     nowPlaying: (media: NowPlayingMedia, options: [ServiceOption])?,
     to stateUpdater: StateUpdater
 ) async {
+    guard await stateUpdater.selectedPlayerID == pid else { return }
     if let playState {
         await stateUpdater.setPlayState(playState)
     }

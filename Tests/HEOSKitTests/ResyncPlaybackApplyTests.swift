@@ -8,7 +8,8 @@ struct ResyncPlaybackApplyTests {
 
     @Test func appliesBothWhenPresent() async {
         let updater = MockStateUpdater()
-        await applyResyncedPlayback(playState: .play, nowPlaying: (NowPlayingMedia(), []), to: updater)
+        updater.selectedPlayerID = 42
+        await applyResyncedPlayback(pid: 42, playState: .play, nowPlaying: (NowPlayingMedia(), []), to: updater)
         #expect(updater.playState == .play)
         #expect(updater.calls.contains { $0.hasPrefix("setNowPlaying") })
     }
@@ -16,7 +17,8 @@ struct ResyncPlaybackApplyTests {
     // The clobber guard: a failed fetch (nil) must leave existing state untouched.
     @Test func skipsEverythingWhenAllNil() async {
         let updater = MockStateUpdater()
-        await applyResyncedPlayback(playState: nil, nowPlaying: nil, to: updater)
+        updater.selectedPlayerID = 42
+        await applyResyncedPlayback(pid: 42, playState: nil, nowPlaying: nil, to: updater)
         #expect(updater.playState == nil)
         #expect(!updater.calls.contains { $0.hasPrefix("setPlayState") })
         #expect(!updater.calls.contains { $0.hasPrefix("setNowPlaying") })
@@ -24,8 +26,16 @@ struct ResyncPlaybackApplyTests {
 
     @Test func appliesPlayStateButSkipsNowPlayingWhenNil() async {
         let updater = MockStateUpdater()
-        await applyResyncedPlayback(playState: .pause, nowPlaying: nil, to: updater)
+        updater.selectedPlayerID = 42
+        await applyResyncedPlayback(pid: 42, playState: .pause, nowPlaying: nil, to: updater)
         #expect(updater.playState == .pause)
         #expect(!updater.calls.contains { $0.hasPrefix("setNowPlaying") })
+    }
+
+    @Test func skipsASpeakerNoLongerSelected() async {
+        let updater = MockStateUpdater()
+        updater.selectedPlayerID = 7
+        await applyResyncedPlayback(pid: 42, playState: .play, nowPlaying: (NowPlayingMedia(), []), to: updater)
+        #expect(updater.calls.isEmpty)
     }
 }
